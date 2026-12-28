@@ -1,42 +1,27 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server.browser'
 import { getAnimation, listAnimations } from './animations/registry'
+import { chartBarProgress, chartPalette, listChartAnimations, pieGradient } from './chart-animation'
+import { dataExportCss, isDataStyle, titleFonts } from './data-style'
+import { presentationTemplates } from './presentation-templates'
+import { ShapeGraphic } from './shape-library'
+import { iconOptions, isShapeIcon, isShapeType, shapeOptions } from './shape-options'
+import type { ShapeType } from './shape-options'
+import type { ChartType, ObjectKind, PresentationFile, Slide, SlideObject, SlideTransition, TableStyle } from './presentation-types'
+import {
+  CANVAS_HEIGHT,
+  CANVAS_WIDTH,
+  constrainGeometry,
+  escapeHtml,
+  safeCssBackground,
+  safeCssColor,
+} from './presentation-utils'
 import './App.css'
 
-type ObjectKind = 'text' | 'shape' | 'table' | 'chart'
-type SlideTransition = 'none' | 'fade' | 'slide-left' | 'slide-right' | 'zoom'
 const DEFAULT_TRANSITION_DURATION = 1.2
 const MIN_TRANSITION_DURATION = 0.4
 const MAX_TRANSITION_DURATION = 3
-
-type SlideObject = {
-  id: string
-  kind: ObjectKind
-  x: number
-  y: number
-  width: number
-  height: number
-  text: string
-  color: string
-  background: string
-  animation: string
-  fontSize: number
-}
-
-type Slide = {
-  id: string
-  title: string
-  background: string
-  objects: SlideObject[]
-  notes: string
-  transition?: SlideTransition
-  transitionDuration?: number
-}
-
-type PresentationFile = {
-  version: 1
-  name: string
-  slides: Slide[]
-}
+const GEOMETRY_EPSILON = 1e-7
 
 type ObjectInteraction = {
   slideId: string
@@ -56,7 +41,7 @@ const clamp = (value: number, min: number, max: number) => Math.max(min, Math.mi
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isObjectKind = (value: unknown): value is ObjectKind =>
-  value === 'text' || value === 'shape' || value === 'table' || value === 'chart'
+  value === 'text' || value === 'shape' || value === 'table' || value === 'chart' || value === 'group'
 const isSlideTransition = (value: unknown): value is SlideTransition =>
   value === 'none' || value === 'fade' || value === 'slide-left' || value === 'slide-right' || value === 'zoom'
 const getSlideTransitionDuration = (slide: Slide) => slide.transitionDuration ?? DEFAULT_TRANSITION_DURATION
@@ -74,27 +59,34 @@ const legacyAnimations: Record<ObjectKind, Record<string, string>> = {
   shape: { fade: 'shape-fade-scale', 'slide-up': 'shape-slide-up', 'slide-left': 'shape-slide', zoom: 'shape-pop', blur: 'shape-fade-scale' },
   table: { fade: 'table-fade', 'slide-up': 'table-rows', 'slide-left': 'table-columns', zoom: 'table-center-expand', blur: 'table-fade' },
   chart: { fade: 'chart-rise-together', 'slide-up': 'chart-rise-bottom', 'slide-left': 'chart-rise-sequence', zoom: 'chart-column-scale', blur: 'chart-count-labels' },
+  group: {},
 }
 
 function getObjectAnimation(kind: ObjectKind, id: string) {
   if (id === 'none') return undefined
   const definition = getAnimation(id)
-  if (definition?.category === kind && (kind !== 'chart' || !definition.variant || definition.variant === 'column')) return definition
+  if (definition?.category === (kind === 'group' ? 'shape' : kind)) return definition
   const migratedId = legacyAnimations[kind][id]
   return migratedId ? getAnimation(migratedId) : undefined
+}
+
+function normalizeObjectAnimation(object: SlideObject): SlideObject {
+  const category = object.kind === 'group' ? 'shape' : object.kind
+  return {
+    ...object,
+    animation: getObjectAnimation(object.kind, object.animation)?.id ?? (object.animation === 'none' ? 'none' : listAnimations(category, object.kind === 'chart' ? 'column' : undefined)[0]?.id ?? 'none'),
+    children: object.children?.map(normalizeObjectAnimation),
+  }
 }
 
 function normalizeAnimationIds(slides: Slide[]): Slide[] {
   return slides.map((slide) => ({
     ...slide,
-    objects: slide.objects.map((object) => ({
-      ...object,
-      animation: getObjectAnimation(object.kind, object.animation)?.id ?? (object.animation === 'none' ? 'none' : listAnimations(object.kind, object.kind === 'chart' ? 'column' : undefined)[0]?.id ?? 'none'),
-    })),
+    objects: slide.objects.map(normalizeObjectAnimation),
   }))
 }
 
-function isSlideObject(value: unknown): value is SlideObject {
+function isSlideObject(value: unknown, maxWidth = CANVAS_WIDTH, maxHeight = CANVAS_HEIGHT, allowGroup = true): value is SlideObject {
   if (!isRecord(value)) return false
   if (typeof value.x !== 'number' || !Number.isFinite(value.x)
     || typeof value.y !== 'number' || !Number.isFinite(value.y)
@@ -102,10 +94,30 @@ function isSlideObject(value: unknown): value is SlideObject {
     || typeof value.height !== 'number' || !Number.isFinite(value.height)
     || typeof value.fontSize !== 'number' || !Number.isFinite(value.fontSize)) return false
   if (!isObjectKind(value.kind) || typeof value.animation !== 'string') return false
+  if (value.chartType !== undefined
+    && !['column', 'bar', 'line', 'area', 'pie', 'donut'].includes(String(value.chartType))) return false
+  if (value.tableStyle !== undefined
+    && !['standard', 'striped', 'minimal', 'bordered'].includes(String(value.tableStyle))) return false
+  if (value.title !== undefined && typeof value.title !== 'string') return false
+  if (value.shapeType !== undefined && !isShapeType(value.shapeType)) return false
+  if (value.iconName !== undefined && !isShapeIcon(value.iconName)) return false
+  if (!isDataStyle(value)) return false
+  if (value.kind === 'group') {
+    if (!allowGroup || typeof value.groupWidth !== 'number' || !Number.isFinite(value.groupWidth) || value.groupWidth <= 0
+      || typeof value.groupHeight !== 'number' || !Number.isFinite(value.groupHeight) || value.groupHeight <= 0
+      || value.groupWidth > CANVAS_WIDTH || value.groupHeight > CANVAS_HEIGHT
+      || value.width !== value.groupWidth || value.height !== value.groupHeight
+      || !Array.isArray(value.children) || value.children.length < 2
+    ) return false
+    const groupWidth = value.groupWidth
+    const groupHeight = value.groupHeight
+    if (!value.children.every((child) => isSlideObject(child, groupWidth, groupHeight, false))) return false
+  } else if (value.children !== undefined || value.groupWidth !== undefined || value.groupHeight !== undefined) return false
   return typeof value.id === 'string'
     && (value.animation === 'none' || getObjectAnimation(value.kind, value.animation) !== undefined)
-    && value.x >= 0 && value.y >= 0 && value.width > 0 && value.height > 0
-    && value.x + value.width <= 1280 && value.y + value.height <= 720
+    && value.x >= -GEOMETRY_EPSILON && value.y >= -GEOMETRY_EPSILON && value.width > 0 && value.height > 0
+    && value.x + value.width <= maxWidth + GEOMETRY_EPSILON && value.y + value.height <= maxHeight + GEOMETRY_EPSILON
+    && value.fontSize >= 12 && value.fontSize <= 72
     && ['text', 'color', 'background'].every((key) => typeof value[key] === 'string')
 }
 
@@ -122,7 +134,7 @@ function isSlide(value: unknown): value is Slide {
         && value.transitionDuration >= MIN_TRANSITION_DURATION
         && value.transitionDuration <= MAX_TRANSITION_DURATION))
     && Array.isArray(value.objects)
-    && value.objects.every(isSlideObject)
+    && value.objects.every((object) => isSlideObject(object))
 }
 
 function parsePresentationFile(value: unknown): PresentationFile {
@@ -144,7 +156,8 @@ function parsePresentationFile(value: unknown): PresentationFile {
 
   const ids = new Set<string>()
   for (const slide of slides) {
-    for (const id of [slide.id, ...slide.objects.map((object) => object.id)]) {
+    const objects = slide.objects.flatMap((object) => [object, ...(object.children ?? [])])
+    for (const id of [slide.id, ...objects.map((object) => object.id)]) {
       if (ids.has(id)) throw new Error('Slayt ve nesne kimlikleri benzersiz olmalı.')
       ids.add(id)
     }
@@ -191,16 +204,6 @@ function downloadBlob(filename: string, blob: Blob) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function escapeHtml(value: string) {
-  return value.replace(/[&<>"']/g, (character) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  })[character] ?? character)
-}
-
 type ChartDraftPoint = { label: string; value: string }
 
 function parseChartDraft(value: string): ChartDraftPoint[] {
@@ -218,6 +221,22 @@ function parseTableDraft(value: string) {
   const rows = lines.map((line) => line.split('|'))
   return { headers, rows }
 }
+
+const chartTypes: { id: ChartType; name: string }[] = [
+  { id: 'column', name: 'Sütun' },
+  { id: 'bar', name: 'Yatay çubuk' },
+  { id: 'line', name: 'Çizgi' },
+  { id: 'area', name: 'Alan' },
+  { id: 'pie', name: 'Pasta' },
+  { id: 'donut', name: 'Halka' },
+]
+
+const tableStyles: { id: TableStyle; name: string }[] = [
+  { id: 'standard', name: 'Standart' },
+  { id: 'striped', name: 'Şeritli' },
+  { id: 'minimal', name: 'Minimal' },
+  { id: 'bordered', name: 'Çerçeveli' },
+]
 
 function ObjectEditorDialog({ object, onClose, onSave }: {
   object: SlideObject
@@ -334,6 +353,7 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     trash: <><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5" /></>,
     text: <><path d="M5 5h14M12 5v14M8 19h8" /></>,
     shape: <rect x="5" y="5" width="14" height="14" rx="3" />,
+    star: <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3Z" />,
     table: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M9 4v16M15 4v16" /></>,
     chart: <><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" /></>,
     play: <path d="m8 5 11 7-11 7Z" />,
@@ -361,8 +381,14 @@ function App() {
     }
   })
   const [activeSlideId, setActiveSlideId] = useState(slides[0].id)
-  const [selectedId, setSelectedId] = useState<string | null>(slides[0].objects[0]?.id ?? null)
+  const [selectedId, setCurrentSelectedId] = useState<string | null>(slides[0].objects[0]?.id ?? null)
+  const [extraSelectedIds, setExtraSelectedIds] = useState<string[]>([])
+  const setSelectedId = (id: string | null) => {
+    setCurrentSelectedId(id)
+    setExtraSelectedIds([])
+  }
   const [editingObjectId, setEditingObjectId] = useState<string | null>(null)
+  const [templatesOpen, setTemplatesOpen] = useState(false)
   const [presenting, setPresenting] = useState(false)
   const [presentIndex, setPresentIndex] = useState(0)
   const [animationElapsed, setAnimationElapsed] = useState(0)
@@ -372,6 +398,7 @@ function App() {
   const [, setHistoryRevision] = useState(0)
   const dragId = useRef<string | null>(null)
   const importFileRef = useRef<HTMLInputElement>(null)
+  const templatesButtonRef = useRef<HTMLButtonElement>(null)
   const slidesRef = useRef(slides)
   const history = useRef({ past: [] as Slide[][], future: [] as Slide[][] })
   const interaction = useRef<ObjectInteraction | null>(null)
@@ -379,9 +406,11 @@ function App() {
 
   const activeSlide = slides.find((slide) => slide.id === activeSlideId) ?? slides[0]
   const selected = activeSlide.objects.find((object) => object.id === selectedId) ?? null
+  const selectedIds = selected ? [selected.id, ...extraSelectedIds.filter((id) => activeSlide.objects.some((object) => object.id === id && id !== selected.id))] : []
+  const selectedObjects = activeSlide.objects.filter((object) => selectedIds.includes(object.id))
   const editingObject = activeSlide.objects.find((object) => object.id === editingObjectId) ?? null
   const availableAnimations = selected
-    ? listAnimations(selected.kind, selected.kind === 'chart' ? 'column' : undefined)
+    ? selected.kind === 'chart' ? listChartAnimations(selected.chartType ?? 'column') : listAnimations(selected.kind === 'group' ? 'shape' : selected.kind)
     : []
 
   const applySlides = (update: (current: Slide[]) => Slide[]) => {
@@ -476,8 +505,17 @@ function App() {
 
   const updateObject = (patch: Partial<SlideObject>) => {
     if (!selected) return
+    const geometryPatch: Partial<SlideObject> = {}
+    if (patch.x !== undefined) geometryPatch.x = patch.x
+    if (patch.y !== undefined) geometryPatch.y = patch.y
+    if (patch.width !== undefined) geometryPatch.width = patch.width
+    if (patch.height !== undefined) geometryPatch.height = patch.height
+    const hasGeometryPatch = Object.keys(geometryPatch).length > 0
+    const geometry = hasGeometryPatch ? constrainGeometry(selected, geometryPatch) : {}
     applySlides((current) => current.map((slide) => slide.id === activeSlide.id
-      ? { ...slide, objects: slide.objects.map((object) => object.id === selected.id ? { ...object, ...patch } : object) }
+      ? { ...slide, objects: slide.objects.map((object) => object.id === selected.id
+        ? { ...object, ...patch, ...geometry }
+        : object) }
       : slide))
   }
 
@@ -490,11 +528,49 @@ function App() {
   const deleteSelectedObject = () => {
     if (!selected) return
     const selectedIndex = activeSlide.objects.findIndex((object) => object.id === selected.id)
-    const remaining = activeSlide.objects.filter((object) => object.id !== selected.id)
+    const remaining = activeSlide.objects.filter((object) => !selectedIds.includes(object.id))
     applySlides((current) => current.map((slide) => slide.id === activeSlide.id
-      ? { ...slide, objects: slide.objects.filter((object) => object.id !== selected.id) }
+      ? { ...slide, objects: slide.objects.filter((object) => !selectedIds.includes(object.id)) }
       : slide))
     setSelectedId(remaining[Math.min(selectedIndex, remaining.length - 1)]?.id ?? null)
+  }
+
+  const selectObject = (id: string, event: React.MouseEvent<HTMLElement>) => {
+    if (!event.shiftKey && !event.ctrlKey && !event.metaKey) {
+      setSelectedId(id)
+      return
+    }
+    const next = selectedIds.includes(id) ? selectedIds.filter((item) => item !== id) : [...selectedIds, id]
+    setCurrentSelectedId(next[0] ?? null)
+    setExtraSelectedIds(next.slice(1))
+  }
+
+  const groupSelectedObjects = () => {
+    if (selectedObjects.length < 2 || selectedObjects.some((object) => object.kind === 'group')) return
+    const x = Math.min(...selectedObjects.map((object) => object.x))
+    const y = Math.min(...selectedObjects.map((object) => object.y))
+    const width = Math.max(...selectedObjects.map((object) => object.x + object.width)) - x
+    const height = Math.max(...selectedObjects.map((object) => object.y + object.height)) - y
+    const group: SlideObject = {
+      id: uid(), kind: 'group', x, y, width, height, groupWidth: width, groupHeight: height,
+      text: '', color: '#172033', background: 'transparent', fontSize: 18, animation: 'shape-fade-scale',
+      children: selectedObjects.map((object) => ({ ...object, x: object.x - x, y: object.y - y })),
+    }
+    const lastIndex = activeSlide.objects.findLastIndex((object) => selectedIds.includes(object.id))
+    applySlides((current) => current.map((slide) => slide.id === activeSlide.id
+      ? { ...slide, objects: slide.objects.flatMap((object, index) => index === lastIndex ? [group] : selectedIds.includes(object.id) ? [] : [object]) }
+      : slide))
+    setSelectedId(group.id)
+  }
+
+  const ungroupSelectedObject = () => {
+    if (!selected || selected.kind !== 'group' || !selected.children) return
+    const children = selected.children.map((child) => ({ ...child, x: child.x + selected.x, y: child.y + selected.y }))
+    applySlides((current) => current.map((slide) => slide.id === activeSlide.id
+      ? { ...slide, objects: slide.objects.flatMap((object) => object.id === selected.id ? children : [object]) }
+      : slide))
+    setCurrentSelectedId(children[0].id)
+    setExtraSelectedIds(children.slice(1).map((child) => child.id))
   }
 
   const closeObjectEditor = useCallback(() => setEditingObjectId(null), [])
@@ -521,7 +597,7 @@ function App() {
       ...slide,
       id: uid(),
       title: `${slide.title} kopyası`,
-      objects: slide.objects.map((object) => ({ ...object, id: uid() })),
+      objects: slide.objects.map((object) => ({ ...object, id: uid(), children: object.children?.map((child) => ({ ...child, id: uid() })) })),
     }
     const index = slides.findIndex((item) => item.id === slide.id)
     const next = [...slides]
@@ -541,14 +617,16 @@ function App() {
     setSelectedId(next[nextIndex].objects[0]?.id ?? null)
   }
 
-  const addObject = (kind: ObjectKind) => {
-    const templates: Record<ObjectKind, SlideObject> = {
+  const addObject = (kind: Exclude<ObjectKind, 'group'>, shapeType?: ShapeType) => {
+    const templates: Record<Exclude<ObjectKind, 'group'>, SlideObject> = {
       text: { id: uid(), kind, x: 180, y: 180, width: 600, height: 80, text: 'Metin ekleyin', color: '#172033', background: 'transparent', animation: 'text-progressive', fontSize: 34 },
       shape: { id: uid(), kind, x: 250, y: 180, width: 260, height: 160, text: 'Yeni kutu', color: '#172033', background: '#edf1ff', animation: 'shape-pop', fontSize: 22 },
-      table: { id: uid(), kind, x: 140, y: 160, width: 680, height: 260, text: 'Ürün|Hedef|Durum\nİlk sürüm|100|Hazır\nYeni özellik|80|Devam ediyor', color: '#172033', background: '#ffffff', animation: 'table-rows', fontSize: 18 },
-      chart: { id: uid(), kind, x: 140, y: 160, width: 680, height: 280, text: 'Ocak:30;Şubat:48;Mart:62;Nisan:76', color: '#5b5ce2', background: '#ffffff', animation: 'chart-rise-sequence', fontSize: 18 },
+      table: { id: uid(), kind, x: 140, y: 160, width: 680, height: 260, text: 'Ürün|Hedef|Durum\nİlk sürüm|100|Hazır\nYeni özellik|80|Devam ediyor', color: '#172033', background: '#ffffff', animation: 'table-rows', fontSize: 18, tableStyle: 'striped', title: 'Tablo başlığı' },
+      chart: { id: uid(), kind, x: 140, y: 160, width: 680, height: 280, text: 'Ocak:30;Şubat:48;Mart:62;Nisan:76', color: '#5b5ce2', background: '#ffffff', animation: 'chart-rise-sequence', fontSize: 18, chartType: 'column', title: 'Grafik başlığı' },
     }
-    const object = templates[kind]
+    const object = kind === 'shape' && shapeType === 'icon'
+      ? { ...templates.shape, shapeType, iconName: 'star' as const, text: '', background: 'transparent', width: 140, height: 140 }
+      : templates[kind]
     applySlides((current) => current.map((slide) => slide.id === activeSlide.id ? { ...slide, objects: [...slide.objects, object] } : slide))
     setSelectedId(object.id)
   }
@@ -569,6 +647,10 @@ function App() {
 
   const startObjectInteraction = (object: SlideObject, mode: ObjectInteraction['mode'], event: React.PointerEvent<HTMLElement>) => {
     if (event.button !== 0) return
+    if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      event.stopPropagation()
+      return
+    }
     const canvas = event.currentTarget.closest('.slide-canvas')
     if (!(canvas instanceof HTMLElement)) return
     event.preventDefault()
@@ -609,7 +691,7 @@ function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Delete' && event.key !== 'Backspace') return
-      if (presenting || editingObjectId || !selected) return
+      if (presenting || editingObjectId || templatesOpen || !selected) return
       const target = event.target
       if (target instanceof HTMLElement && (
         target.isContentEditable
@@ -621,7 +703,7 @@ function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [presenting, editingObjectId, selected])
+  }, [presenting, editingObjectId, templatesOpen, selected, extraSelectedIds])
 
   useEffect(() => {
     if (!presenting) return
@@ -649,16 +731,29 @@ function App() {
   const exportHtml = () => {
     const playbackData = slides.map((slide) => slide.objects.map((object) => {
       const animation = getObjectAnimation(object.kind, object.animation)
+      const values = object.kind === 'chart'
+        ? parseChartDraft(object.text).map((point) => {
+            const value = Number(point.value)
+            return Number.isFinite(value) && value >= 0 ? value : 0
+          })
+        : []
       return animation
         ? {
             id: animation.id,
             duration: animation.duration.default,
             frames: Array.from({ length: 31 }, (_, index) => animation.evaluate(index / 30)),
+            barFrames: object.kind === 'chart' && object.chartType === 'bar' && animation.id.startsWith('chart-hbar-')
+              ? values.map((_, barIndex) => Array.from({ length: 31 }, (_, frame) => chartBarProgress(animation.id, frame / 30, barIndex, values.length)))
+              : undefined,
+            pieFrames: object.kind === 'chart' && (object.chartType === 'pie' || object.chartType === 'donut') && animation.id.startsWith('chart-pie-')
+              ? Array.from({ length: 31 }, (_, frame) => pieGradient(values, object.color, frame / 30, animation.id))
+              : undefined,
           }
         : null
     }))
     const playbackJson = JSON.stringify(playbackData).replace(/</g, '\\u003c')
     const transitionStyles = `<style>
+      ${dataExportCss}
       @keyframes exportedFade{from{opacity:0}to{opacity:1}}
       @keyframes exportedFromLeft{from{opacity:0;clip-path:inset(0 0 0 100%)}to{opacity:1;clip-path:inset(0)}}
       @keyframes exportedFromRight{from{opacity:0;clip-path:inset(0 100% 0 0)}to{opacity:1;clip-path:inset(0)}}
@@ -677,43 +772,83 @@ function App() {
       }
     </style>`
     const slideMarkup = transitionStyles + slides.map((slide) => {
-      const objects = slide.objects.map((object, objectIndex) => {
-        const position = `data-object-index="${objectIndex}" style="left:${object.x}px;top:${object.y}px;width:${object.width}px;height:${object.height}px`
-        if (object.kind === 'table') {
-          const [header, ...rows] = object.text.split('\n')
-          return `<div class="object table" ${position}"><table><thead><tr>${header.split('|').map((cell) => `<th>${escapeHtml(cell)}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${row.split('|').map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
-        }
-        if (object.kind === 'chart') {
-          const values = object.text.split(';').map((item) => item.split(':')).filter((item) => item.length === 2)
-          const max = Math.max(...values.map((item) => Number(item[1]) || 0), 1)
-          return `<div class="object chart" ${position};color:${escapeHtml(object.color)}"><div class="bars">${values.map((item) => `<div class="bar-wrap"><b data-height="${((Number(item[1]) || 0) / max) * 76}%" style="height:${((Number(item[1]) || 0) / max) * 76}%"></b><span>${escapeHtml(item[0])}</span></div>`).join('')}</div></div>`
-        }
-        if (object.kind === 'shape') {
-          return `<div class="object shape" ${position};background:${escapeHtml(object.background)};color:${escapeHtml(object.color)};font-size:${object.fontSize}px">${escapeHtml(object.text).replaceAll('\n', '<br>')}</div>`
-        }
-        return `<div class="object text" ${position};color:${escapeHtml(object.color)};font-size:${object.fontSize}px">${escapeHtml(object.text)}</div>`
-      }).join('')
+      const objects = slide.objects.map((object, objectIndex) => renderExportObject(object, objectIndex)).join('')
       const transitionDuration = getSlideTransitionDuration(slide)
-      return `<section class="slide" data-transition="${slide.transition ?? 'none'}" style="--slide-transition-duration:${transitionDuration}s;background:${escapeHtml(slide.background)}">${objects}</section>`
+      return `<section class="slide" data-transition="${slide.transition ?? 'none'}" style="--slide-transition-duration:${transitionDuration}s;background:${safeCssBackground(slide.background)}">${objects}</section>`
     }).join('')
 
-    const html = `<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(projectName)}</title><style>*{box-sizing:border-box}body{margin:0;background:#111827;font-family:Inter,Segoe UI,sans-serif;overflow:hidden}.slide{display:none;width:1280px;height:720px;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);overflow:hidden}.slide.active{display:block}.object{position:absolute;transform-origin:center}.text{white-space:pre-wrap}.shape{display:flex;align-items:center;justify-content:center;border-radius:16px;text-align:center;white-space:pre-line}.table table{width:100%;height:100%;border-collapse:collapse;background:white}.table th,.table td{border:1px solid #dde3ef;padding:14px;text-align:left}.table th{background:#eef1ff}.chart{padding:28px}.bars{height:100%;display:flex;align-items:flex-end;gap:22px}.bar-wrap{flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}.bar-wrap b{width:65%;background:linear-gradient(180deg,#7274f4,#4d50d8);border-radius:8px 8px 2px 2px}.bar-wrap span{height:25px;margin-top:8px;color:#64748b;font-size:14px}#nav{position:fixed;z-index:20;right:20px;bottom:20px;color:white;background:#0008;padding:8px 12px;border-radius:20px}</style><div id="slides">${slideMarkup}</div><div id="nav"></div><script>const playback=${playbackJson};let i=0,frame=0;const s=[...document.querySelectorAll('.slide')];const clamp=v=>Math.max(0,Math.min(1,v));function visualAt(record,p){const n=p*(record.frames.length-1),a=Math.floor(n),b=Math.min(record.frames.length-1,a+1),t=n-a,x=record.frames[a],y=record.frames[b],out={};for(const k of new Set([...Object.keys(x),...Object.keys(y)])){out[k]=typeof x[k]==='number'&&typeof y[k]==='number'?x[k]+(y[k]-x[k])*t:(t<.5?x[k]:y[k])}return out}function apply(node,v){const tr=[];if(v.translateX!==undefined)tr.push('translateX('+v.translateX+'px)');if(v.translateY!==undefined)tr.push('translateY('+v.translateY+'px)');if(v.scale!==undefined)tr.push('scale('+v.scale+')');if(v.scaleX!==undefined)tr.push('scaleX('+v.scaleX+')');if(v.scaleY!==undefined)tr.push('scaleY('+v.scaleY+')');if(v.rotation!==undefined)tr.push('rotate('+v.rotation+'deg)');if(v.rotationX!==undefined)tr.push('rotateX('+v.rotationX+'deg)');if(v.rotationY!==undefined)tr.push('rotateY('+v.rotationY+'deg)');node.style.transform=tr.join(' ')||'';node.style.opacity=v.opacity===undefined?'1':v.opacity;const filters=[];if(v.blur!==undefined)filters.push('blur('+v.blur+'px)');if(v.brightness!==undefined)filters.push('brightness('+v.brightness+')');if(v.contrast!==undefined)filters.push('contrast('+v.contrast+')');node.style.filter=filters.join(' ');node.style.clipPath=v.clip||(v.revealed===undefined?'':'inset(0 '+(100-v.revealed*100)+'% 0 0)')}function play(){cancelAnimationFrame(frame);const nodes=[...s[i].querySelectorAll('[data-object-index]')],records=playback[i]||[],longest=Math.max(.3,...records.filter(Boolean).map(x=>x.duration)),stagger=Math.min(.3,longest*.18),total=longest+stagger*Math.max(0,nodes.length-1);let start=null;nodes.forEach((node,index)=>{if(records[index])node.style.opacity='0'});function tick(now){start=start===null?now:start;const elapsed=Math.min(total,(now-start)/1000);nodes.forEach((node,index)=>{const record=records[index];if(!record)return;const p=clamp((elapsed-index*stagger)/record.duration),v=visualAt(record,p);apply(node,v);if(record.id.startsWith('chart-'))node.querySelectorAll('.bar-wrap b').forEach((bar,barIndex)=>{let part=p;if(record.id==='chart-rise-sequence'||record.id==='chart-column-wave'||record.id==='chart-column-reverse'){const count=nodes[index].querySelectorAll('.bar-wrap').length,order=record.id==='chart-column-reverse'?count-1-barIndex:barIndex;part=clamp(p*(count+1)-order*(record.id==='chart-column-wave'?.55:1))}const target=parseFloat(bar.dataset.height)||0;bar.style.height=(target*part)+'%'})});if(elapsed<total)frame=requestAnimationFrame(tick)}frame=requestAnimationFrame(tick)}function resize(){const scale=Math.min(innerWidth/1280,innerHeight/720);s.forEach(x=>x.style.transform='translate(-50%,-50%) scale('+scale+')')}function show(n){i=(n+s.length)%s.length;s.forEach((x,j)=>x.classList.toggle('active',j===i));nav.textContent=(i+1)+' / '+s.length;play()}addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key==='PageDown'||e.key===' ')show(i+1);if(e.key==='ArrowLeft'||e.key==='PageUp')show(i-1)});addEventListener('resize',resize);resize();show(0)</script></html>`
+    const html = `<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(projectName)}</title><style>*{box-sizing:border-box}body{margin:0;background:#111827;font-family:Inter,Segoe UI,sans-serif;overflow:hidden}.slide{display:none;width:1280px;height:720px;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);overflow:hidden}.slide.active{display:block}.object{position:absolute;transform-origin:center}.text{white-space:pre-wrap}.shape{display:flex;align-items:center;justify-content:center;border-radius:16px;text-align:center;white-space:pre-line}.table table{width:100%;height:100%;border-collapse:collapse;background:white}.table th,.table td{border:1px solid #dde3ef;padding:14px;text-align:left}.table th{background:#eef1ff}.chart{padding:28px}.bars{height:100%;display:flex;align-items:flex-end;gap:22px}.bar-wrap{flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}.bar-wrap b{width:65%;background:linear-gradient(180deg,#7274f4,#4d50d8);border-radius:8px 8px 2px 2px}.bar-wrap span{height:25px;margin-top:8px;color:#64748b;font-size:14px}#nav{position:fixed;z-index:20;right:20px;bottom:20px;color:white;background:#0008;padding:8px 12px;border-radius:20px}</style><div id="slides">${slideMarkup}</div><div id="nav"></div><script>
+      const playback=${playbackJson};let i=0,frame=0;
+      const s=[...document.querySelectorAll('.slide')],clamp=v=>Math.max(0,Math.min(1,v));
+      function visualAt(record,p){
+        const n=p*(record.frames.length-1),a=Math.floor(n),b=Math.min(record.frames.length-1,a+1),t=n-a,x=record.frames[a],y=record.frames[b],out={};
+        for(const k of new Set([...Object.keys(x),...Object.keys(y)]))out[k]=typeof x[k]==='number'&&typeof y[k]==='number'?x[k]+(y[k]-x[k])*t:(t<.5?x[k]:y[k]);
+        return out
+      }
+      function apply(node,v,chartParts){
+        const tr=[];
+        if(v.translateX!==undefined)tr.push('translateX('+v.translateX+'px)');
+        if(v.translateY!==undefined)tr.push('translateY('+v.translateY+'px)');
+        if(v.scale!==undefined)tr.push('scale('+v.scale+')');
+        if(v.scaleX!==undefined)tr.push('scaleX('+v.scaleX+')');
+        if(v.scaleY!==undefined)tr.push('scaleY('+v.scaleY+')');
+        if(v.rotation!==undefined)tr.push('rotate('+v.rotation+'deg)');
+        if(v.rotationX!==undefined)tr.push('rotateX('+v.rotationX+'deg)');
+        if(v.rotationY!==undefined)tr.push('rotateY('+v.rotationY+'deg)');
+        node.style.transform=tr.join(' ')||'';node.style.opacity=v.opacity===undefined?'1':v.opacity;
+        const filters=[];
+        if(v.blur!==undefined)filters.push('blur('+v.blur+'px)');
+        if(v.brightness!==undefined)filters.push('brightness('+v.brightness+')');
+        if(v.contrast!==undefined)filters.push('contrast('+v.contrast+')');
+        node.style.filter=filters.join(' ');
+        node.style.clipPath=v.clip||(!chartParts&&v.revealed!==undefined?'inset(0 '+(100-v.revealed*100)+'% 0 0)':'')
+      }
+      function sample(frames,p){const n=p*(frames.length-1),a=Math.floor(n),b=Math.min(frames.length-1,a+1);return frames[a]+(frames[b]-frames[a])*(n-a)}
+      function play(){
+        cancelAnimationFrame(frame);
+        const nodes=[...s[i].querySelectorAll('[data-object-index]')],records=playback[i]||[],longest=Math.max(.3,...records.filter(Boolean).map(x=>x.duration)),stagger=Math.min(.3,longest*.18),total=longest+stagger*Math.max(0,nodes.length-1);
+        let start=null;
+        nodes.forEach((node,index)=>{if(records[index])node.style.opacity='0'});
+        function tick(now){
+          start=start===null?now:start;const elapsed=Math.min(total,(now-start)/1000);
+          nodes.forEach((node,index)=>{
+            const record=records[index];if(!record)return;
+            const p=clamp((elapsed-index*stagger)/record.duration),v=visualAt(record,p);
+            apply(node,v,record.barFrames||record.pieFrames);
+            if(record.barFrames)node.querySelectorAll('.chart-horizontal-row').forEach((row,barIndex)=>{
+              const bar=row.querySelector('b'),value=row.querySelector('strong'),part=sample(record.barFrames[barIndex],p);
+              bar.style.width=(Number(bar.dataset.width)*part)+'%';value.textContent=Math.round(Number(value.dataset.value)*part)
+            });
+            if(record.pieFrames){
+              const pie=node.querySelector('.chart-pie'),segments=node.querySelector('.chart-donut-segments'),value=node.querySelector('.chart-donut-center strong');
+              (segments||pie).style.background=record.pieFrames[Math.round(p*(record.pieFrames.length-1))];
+              if(value)value.textContent=Math.round(Number(value.dataset.total)*p)
+            }
+            if(record.id.startsWith('chart-'))node.querySelectorAll('.bar-wrap b').forEach((bar,barIndex)=>{
+              let part=p;
+              if(record.id==='chart-rise-sequence'||record.id==='chart-column-wave'||record.id==='chart-column-reverse'){
+                const count=node.querySelectorAll('.bar-wrap').length,order=record.id==='chart-column-reverse'?count-1-barIndex:barIndex;
+                part=clamp(p*(count+1)-order*(record.id==='chart-column-wave'?.55:1))
+              }
+              bar.style.height=(parseFloat(bar.dataset.height)*part)+'%'
+            })
+          });
+          if(elapsed<total)frame=requestAnimationFrame(tick)
+        }
+        frame=requestAnimationFrame(tick)
+      }
+      function resize(){const scale=Math.min(innerWidth/1280,innerHeight/720);s.forEach(x=>x.style.transform='translate(-50%,-50%) scale('+scale+')')}
+      function show(n){i=(n+s.length)%s.length;s.forEach((x,j)=>x.classList.toggle('active',j===i));nav.textContent=(i+1)+' / '+s.length;play()}
+      addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key==='PageDown'||e.key===' ')show(i+1);if(e.key==='ArrowLeft'||e.key==='PageUp')show(i-1)});
+      addEventListener('resize',resize);resize();show(0)
+    </script></html>`
     downloadBlob('sunum.html', new Blob([html], { type: 'text/html;charset=utf-8' }))
   }
 
   const exportPdf = () => {
     const win = window.open('', '_blank')
     if (!win) return
-    const slideMarkup = slides.map((slide) => `<section class="slide" style="background:${slide.background}">${slide.objects.map((object) => {
-      if (object.kind === 'table') {
-        const [header, ...rows] = object.text.split('\n')
-        return `<div class="object" style="left:${object.x}px;top:${object.y}px;width:${object.width}px;height:${object.height}px"><table><thead><tr>${header.split('|').map((cell) => `<th>${cell}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${row.split('|').map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
-      }
-      if (object.kind === 'chart') {
-        return `<div class="object" style="left:${object.x}px;top:${object.y}px;width:${object.width}px;height:${object.height}px"><div class="chart-bars">${object.text.split(';').map((item) => { const [label, value] = item.split(':'); return `<div><b style="height:${Math.min(90, Number(value) || 20)}%"></b><span>${label}</span></div>` }).join('')}</div></div>`
-      }
-      return `<div class="object ${object.kind}" style="left:${object.x}px;top:${object.y}px;width:${object.width}px;height:${object.height}px;color:${object.color};background:${object.background};font-size:${object.fontSize}px">${object.text.replaceAll('\n', '<br>')}</div>`
-    }).join('')}</section>`).join('')
+    const slideMarkup = `<style>${dataExportCss}</style>` + slides.map((slide) => `<section class="slide" style="background:${safeCssBackground(slide.background)}">${slide.objects.map((object) => renderExportObject(object)).join('')}</section>`).join('')
     win.document.write(`<!doctype html><html><head><style>@page{size:16in 9in;margin:0}*{box-sizing:border-box}body{margin:0;font-family:Segoe UI,sans-serif}.slide{width:16in;height:9in;position:relative;page-break-after:always;overflow:hidden}.object{position:absolute}.shape{display:flex;align-items:center;justify-content:center;text-align:center;border-radius:16px}.text{white-space:pre-wrap}.table table{width:100%;height:100%;border-collapse:collapse;background:white}.table th,.table td{border:1px solid #ddd;padding:10px}.table th{background:#eef1ff}.chart-bars{height:100%;display:flex;align-items:flex-end;gap:18px;padding:30px}.chart-bars div{flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end}.chart-bars b{background:#5b5ce2}.chart-bars span{text-align:center;margin-top:5px}</style></head><body>${slideMarkup}</body></html>`)
     win.document.close()
     win.focus()
@@ -752,6 +887,30 @@ function App() {
     window.setTimeout(() => setSavedMessage(''), 1800)
   }
 
+  const closeTemplates = useCallback(() => {
+    setTemplatesOpen(false)
+    templatesButtonRef.current?.focus()
+  }, [])
+
+  const openTemplate = (presentation: PresentationFile) => {
+    if (!window.confirm('Şablonu açmak mevcut sunumunuzun yerini alır ve geri alınamaz. Saklamak istiyorsanız önce JSON olarak indirin. Devam edilsin mi?')) return
+    try {
+      const parsed = parsePresentationFile(presentation)
+      slidesRef.current = parsed.slides
+      history.current = { past: [], future: [] }
+      setSlides(parsed.slides)
+      setHistoryRevision((revision) => revision + 1)
+      setProjectName(parsed.name)
+      setActiveSlideId(parsed.slides[0].id)
+      setSelectedId(parsed.slides[0].objects[0]?.id ?? null)
+      setEditingObjectId(null)
+      setRightTab('design')
+      closeTemplates()
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'Şablon açılamadı.')
+    }
+  }
+
   if (presenting) {
     const slide = slides[presentIndex]
     return (
@@ -762,7 +921,7 @@ function App() {
           className={`presenter-slide transition-${slide.transition ?? 'none'}`}
           style={{ '--slide-transition-duration': `${getSlideTransitionDuration(slide)}s` } as React.CSSProperties}
         >
-          <SlideCanvas slide={slide} selectedId={null} animate animationElapsed={animationElapsed} />
+          <SlideCanvas slide={slide} animate animationElapsed={animationElapsed} />
         </div>
         <div className="presenter-counter">{presentIndex + 1} / {slides.length}</div>
       </div>
@@ -790,7 +949,13 @@ function App() {
 
       <div className="workspace">
         <aside className="left-panel">
-          <div className="panel-heading"><span>Slaytlar</span><button className="icon-button small" onClick={addSlide} title="Slayt ekle"><Icon name="plus" /></button></div>
+          <div className="panel-heading">
+            <span>Slaytlar</span>
+            <div className="panel-heading-actions">
+              <button ref={templatesButtonRef} className="template-gallery-button" onClick={() => setTemplatesOpen(true)}>Şablonlar</button>
+              <button className="icon-button small" onClick={addSlide} title="Slayt ekle"><Icon name="plus" /></button>
+            </div>
+          </div>
           <div className="slide-list">
             {slides.map((slide, index) => (
               <div
@@ -808,7 +973,7 @@ function App() {
                 onClick={() => { setActiveSlideId(slide.id); setSelectedId(slide.objects[0]?.id ?? null) }}
               >
                 <span className="slide-number">{index + 1}</span>
-                <div className="thumbnail"><SlideCanvas slide={slide} selectedId={null} thumbnail /></div>
+                <SlideThumbnail slide={slide} />
                 <div className="slide-actions">
                   <button
                     className="slide-action-button"
@@ -837,15 +1002,19 @@ function App() {
           <div className="insert-toolbar">
             <button onClick={() => addObject('text')}><Icon name="text" /><span>Metin</span></button>
             <button onClick={() => addObject('shape')}><Icon name="shape" /><span>Şekil</span></button>
+            <button onClick={() => addObject('shape', 'icon')}><Icon name="star" /><span>İkon</span></button>
             <button onClick={() => addObject('table')}><Icon name="table" /><span>Tablo</span></button>
             <button onClick={() => addObject('chart')}><Icon name="chart" /><span>Grafik</span></button>
+            <span className="toolbar-divider" />
+            <button onClick={groupSelectedObjects} disabled={selectedObjects.length < 2 || selectedObjects.some((object) => object.kind === 'group')} title="Birden fazla nesneyi Shift veya Ctrl ile seçin">Grupla</button>
+            <button onClick={ungroupSelectedObject} disabled={selectedObjects.length !== 1 || selected?.kind !== 'group'}>Grubu çöz</button>
           </div>
           <div className="canvas-wrap">
             <div className="canvas-shell">
               <SlideCanvas
                 slide={activeSlide}
-                selectedId={selectedId}
-                onSelect={setSelectedId}
+                selectedIds={selectedIds}
+                onSelect={selectObject}
                 onObjectPointerDown={startObjectInteraction}
                 onObjectDoubleClick={startObjectEditor}
               />
@@ -876,35 +1045,175 @@ function App() {
                   <div className="color-row"><input type="color" value={activeSlide.background.startsWith('#') ? activeSlide.background : '#edf3ff'} onChange={(event) => updateSlide({ background: event.target.value })} /><span>{activeSlide.background.startsWith('#') ? activeSlide.background : 'Gradyan'}</span></div>
                 </label>
               </section>
-              {selected ? (
+              {selectedObjects.length > 1 ? (
+                <section><h3>{selectedObjects.length} nesne seçildi</h3><p>Nesneleri gruplamak için araç çubuğundaki Grupla düğmesini kullanın.</p></section>
+              ) : selected ? (
                 <section>
                   <div className="object-section-heading">
                     <h3>Nesne</h3>
                     <button className="delete-object-button" onClick={deleteSelectedObject}><Icon name="trash" size={14} /> Nesneyi sil</button>
                   </div>
-                  {(selected.kind === 'text' || selected.kind === 'shape') && (
+                  {selected.kind === 'shape' && (
+                    <>
+                      <label>Şekil türü
+                        <select value={selected.shapeType ?? 'rounded'} onChange={(event) => {
+                          if (isShapeType(event.target.value)) updateObject({ shapeType: event.target.value })
+                        }}>
+                          {shapeOptions.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
+                        </select>
+                      </label>
+                      {selected.shapeType === 'icon' && (
+                        <div className="shape-icon-picker" role="group" aria-label="İkon seçimi">
+                          {iconOptions.map((icon) => (
+                            <button key={icon.id} type="button" className={(selected.iconName ?? 'star') === icon.id ? 'active' : ''} aria-label={icon.name} aria-pressed={(selected.iconName ?? 'star') === icon.id} title={icon.name} onClick={() => updateObject({ iconName: icon.id })}>
+                              <span className="shape-icon-preview"><ShapeGraphic type="icon" icon={icon.id} fill="transparent" color="#4c50ce" /></span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {(selected.kind === 'text' || (selected.kind === 'shape' && selected.shapeType !== 'icon')) && (
                     <label>{selected.kind === 'text' ? 'Metin' : 'İçerik'}<textarea rows={4} value={selected.text} onChange={(event) => updateObject({ text: event.target.value })} /></label>
                   )}
                   {(selected.kind === 'table' || selected.kind === 'chart') && (
-                    <div className="data-editor-shortcut">
-                      <span>{selected.kind === 'table'
-                        ? `${parseTableDraft(selected.text).rows.length} veri satırı · ${parseTableDraft(selected.text).headers.length} sütun`
-                        : `${parseChartDraft(selected.text).length} veri noktası`}</span>
-                      <button onClick={() => setEditingObjectId(selected.id)}>Verileri düzenle</button>
-                    </div>
-                  )}
-                  {selected.kind !== 'table' && selected.kind !== 'chart' && (
                     <>
-                      <label>Yazı boyutu<input type="range" min="12" max="72" value={selected.fontSize} onChange={(event) => updateObject({ fontSize: Number(event.target.value) })} /><span className="range-value">{selected.fontSize} px</span></label>
-                      <label>Metin rengi<div className="color-row"><input type="color" value={selected.color} onChange={(event) => updateObject({ color: event.target.value })} /><span>{selected.color}</span></div></label>
+                      <label>{selected.kind === 'table' ? 'Tablo başlığı' : 'Grafik başlığı'}
+                        <input value={selected.title ?? ''} onChange={(event) => updateObject({ title: event.target.value })} />
+                      </label>
+                      <div className="data-editor-shortcut">
+                        <span>{selected.kind === 'table'
+                          ? `${parseTableDraft(selected.text).rows.length} veri satırı · ${parseTableDraft(selected.text).headers.length} sütun`
+                          : `${parseChartDraft(selected.text).length} veri noktası`}</span>
+                        <button onClick={() => setEditingObjectId(selected.id)}>Verileri düzenle</button>
+                      </div>
                     </>
                   )}
-                  {selected.kind === 'shape' && <label>Dolu renk<div className="color-row"><input type="color" value={selected.background} onChange={(event) => updateObject({ background: event.target.value })} /><span>{selected.background}</span></div></label>}
+                  {selected.kind === 'chart' && (
+                    <label>Grafik türü
+                      <div className="chart-type-grid">
+                        {chartTypes.map((type) => (
+                          <button
+                            key={type.id}
+                            type="button"
+                            className={(selected.chartType ?? 'column') === type.id ? 'active' : ''}
+                            onClick={() => {
+                              const firstAnimation = listChartAnimations(type.id)[0]?.id ?? 'none'
+                              updateObject({ chartType: type.id, animation: firstAnimation })
+                            }}
+                          >{type.name}</button>
+                        ))}
+                      </div>
+                    </label>
+                  )}
+                  {selected.kind === 'table' && (
+                    <label>Tablo görünümü
+                      <div className="table-style-grid">
+                        {tableStyles.map((style) => (
+                          <button
+                            key={style.id}
+                            type="button"
+                            className={(selected.tableStyle ?? 'standard') === style.id ? 'active' : ''}
+                            onClick={() => updateObject({ tableStyle: style.id })}
+                          >{style.name}</button>
+                        ))}
+                      </div>
+                    </label>
+                  )}
+                  {(selected.kind === 'table' || selected.kind === 'chart') && (
+                    <>
+                      <h3>Başlık biçimi</h3>
+                      <label>Başlık hizalama
+                        <select value={selected.titleAlign ?? 'left'} onChange={(event) => {
+                          const value = event.target.value
+                          if (value === 'left' || value === 'center' || value === 'right') updateObject({ titleAlign: value })
+                        }}>
+                          <option value="left">Sol</option>
+                          <option value="center">Orta</option>
+                          <option value="right">Sağ</option>
+                        </select>
+                      </label>
+                      <label>Başlık yazı tipi
+                        <select value={selected.titleFont ?? 'Varsayılan'} onChange={(event) => {
+                          const font = titleFonts.find((item) => item === event.target.value)
+                          if (font) updateObject({ titleFont: font })
+                        }}>
+                          {titleFonts.map((font) => <option key={font} value={font}>{font}</option>)}
+                        </select>
+                      </label>
+                      <label>Başlık punto
+                        <input type="range" min="10" max="48" value={selected.titleFontSize ?? 16} onChange={(event) => updateObject({ titleFontSize: Number(event.target.value) })} />
+                        <span className="range-value">{selected.titleFontSize ?? 16} px</span>
+                      </label>
+                      <label className="checkbox-row"><input type="checkbox" checked={selected.titleBold ?? true} onChange={(event) => updateObject({ titleBold: event.target.checked })} />Kalın başlık</label>
+                      <label className="checkbox-row"><input type="checkbox" checked={selected.titleItalic ?? false} onChange={(event) => updateObject({ titleItalic: event.target.checked })} />İtalik başlık</label>
+                      <label>Başlık rengi
+                        <div className="color-row"><input type="color" value={selected.titleColor ?? '#172033'} onChange={(event) => updateObject({ titleColor: event.target.value })} /><span>{selected.titleColor ?? '#172033'}</span></div>
+                      </label>
+                      <h3>Görünüm</h3>
+                      <label className="checkbox-row"><input type="checkbox" checked={selected.transparent ?? false} onChange={(event) => updateObject({ transparent: event.target.checked })} />Şeffaf arka plan</label>
+                      {!selected.transparent && <label>Nesne arka plan rengi
+                        <div className="color-row"><input type="color" value={/^#[0-9a-f]{6}$/i.test(selected.background) ? selected.background : '#ffffff'} onChange={(event) => updateObject({ background: event.target.value })} /><span>{selected.background}</span></div>
+                      </label>}
+                      <label>Kenarlık kalınlığı
+                        <input type="range" min="0" max="10" value={selected.borderWidth ?? 0} onChange={(event) => updateObject({ borderWidth: Number(event.target.value) })} />
+                        <span className="range-value">{selected.borderWidth ?? 0} px</span>
+                      </label>
+                      {(selected.borderWidth ?? 0) > 0 && <label>Kenarlık rengi
+                        <div className="color-row"><input type="color" value={selected.borderColor ?? '#64748b'} onChange={(event) => updateObject({ borderColor: event.target.value })} /><span>{selected.borderColor ?? '#64748b'}</span></div>
+                      </label>}
+                      <label>Köşe yuvarlaklığı
+                        <input type="range" min="0" max="80" value={selected.cornerRadius ?? 0} onChange={(event) => updateObject({ cornerRadius: Number(event.target.value) })} />
+                        <span className="range-value">{selected.cornerRadius ?? 0} px</span>
+                      </label>
+                    </>
+                  )}
+                  {selected.kind === 'chart' && (
+                    <>
+                      <h3>Grafik ölçüleri</h3>
+                      {(selected.chartType ?? 'column') === 'column' && <label>Sütun genişliği
+                        <input type="range" min="10" max="100" value={selected.barWidth ?? 70} onChange={(event) => updateObject({ barWidth: Number(event.target.value) })} />
+                        <span className="range-value">%{selected.barWidth ?? 70}</span>
+                      </label>}
+                      {selected.chartType === 'bar' && <label>Çubuk kalınlığı
+                        <input type="range" min="4" max="36" value={selected.barThickness ?? 16} onChange={(event) => updateObject({ barThickness: Number(event.target.value) })} />
+                        <span className="range-value">{selected.barThickness ?? 16} px</span>
+                      </label>}
+                      {(selected.chartType === 'line' || selected.chartType === 'area') && <label>Çizgi kalınlığı
+                        <input type="range" min="1" max="12" value={selected.lineWidth ?? 5} onChange={(event) => updateObject({ lineWidth: Number(event.target.value) })} />
+                        <span className="range-value">{selected.lineWidth ?? 5} px</span>
+                      </label>}
+                      {(selected.chartType === 'pie' || selected.chartType === 'donut') && <>
+                        <label>Pasta boyutu
+                          <input type="range" min="30" max="100" value={selected.pieSize ?? 72} onChange={(event) => updateObject({ pieSize: Number(event.target.value) })} />
+                          <span className="range-value">%{selected.pieSize ?? 72}</span>
+                        </label>
+                        <label>Bilgi kutusu genişliği
+                          <input type="range" min="15" max="60" value={selected.legendWidth ?? 40} onChange={(event) => updateObject({ legendWidth: Number(event.target.value) })} />
+                          <span className="range-value">%{selected.legendWidth ?? 40}</span>
+                        </label>
+                      </>}
+                    </>
+                  )}
+                  {(selected.kind === 'text' || selected.kind === 'shape') && (
+                    <>
+                      {selected.shapeType !== 'icon' && <label>Yazı boyutu<input type="range" min="12" max="72" value={selected.fontSize} onChange={(event) => updateObject({ fontSize: Number(event.target.value) })} /><span className="range-value">{selected.fontSize} px</span></label>}
+                      <label>{selected.kind === 'shape' && selected.shapeType === 'icon' ? 'İkon rengi' : 'Metin rengi'}<div className="color-row"><input type="color" aria-label={selected.kind === 'shape' && selected.shapeType === 'icon' ? 'İkon rengi' : 'Metin rengi'} value={/^#[0-9a-f]{6}$/i.test(selected.color) ? selected.color : '#172033'} onChange={(event) => updateObject({ color: event.target.value })} /><span>{selected.color}</span></div></label>
+                    </>
+                  )}
+                  {selected.kind === 'shape' && selected.shapeType !== 'icon' && (
+                    <>
+                      <label className="checkbox-row"><input type="checkbox" checked={selected.transparent ?? false} onChange={(event) => updateObject({ transparent: event.target.checked })} />Şeffaf dolgu</label>
+                      {!selected.transparent && <label>Dolu renk<div className="color-row"><input type="color" value={/^#[0-9a-f]{6}$/i.test(selected.background) ? selected.background : '#edf1ff'} onChange={(event) => updateObject({ background: event.target.value })} /><span>{selected.background}</span></div></label>}
+                      <label>Şekil kenarlığı<input type="range" min="0" max="10" value={selected.borderWidth ?? 0} onChange={(event) => updateObject({ borderWidth: Number(event.target.value) })} /><span className="range-value">{selected.borderWidth ?? 0} px</span></label>
+                      {(selected.borderWidth ?? 0) > 0 && <label>Şekil kenarlık rengi<div className="color-row"><input type="color" aria-label="Şekil kenarlık rengi" value={selected.borderColor ?? '#64748b'} onChange={(event) => updateObject({ borderColor: event.target.value })} /><span>{selected.borderColor ?? '#64748b'}</span></div></label>}
+                    </>
+                  )}
                   <div className="position-grid">
                     <label>X<input type="number" value={selected.x} onChange={(event) => updateObject({ x: Number(event.target.value) })} /></label>
                     <label>Y<input type="number" value={selected.y} onChange={(event) => updateObject({ y: Number(event.target.value) })} /></label>
-                    <label>G<input type="number" value={selected.width} onChange={(event) => updateObject({ width: Number(event.target.value) })} /></label>
-                    <label>Yük<input type="number" value={selected.height} onChange={(event) => updateObject({ height: Number(event.target.value) })} /></label>
+                    <label>G<input type="number" disabled={selected.kind === 'group'} value={selected.width} onChange={(event) => updateObject({ width: Number(event.target.value) })} /></label>
+                    <label>Yük<input type="number" disabled={selected.kind === 'group'} value={selected.height} onChange={(event) => updateObject({ height: Number(event.target.value) })} /></label>
                   </div>
                 </section>
               ) : <div className="empty-selection">Bir nesne seçin</div>}
@@ -917,7 +1226,7 @@ function App() {
             <div className="properties">
               <section>
                 <h3>Giriş animasyonu</h3>
-                {selected ? (
+                {selected && selectedObjects.length === 1 ? (
                   <div className="animation-grid">
                     <button className={selected.animation === 'none' ? 'active' : ''} onClick={() => updateObject({ animation: 'none' })}>
                       <span className="motion-preview"><span>—</span></span>
@@ -973,71 +1282,217 @@ function App() {
         </aside>
       </div>
       {editingObject && <ObjectEditorDialog object={editingObject} onClose={closeObjectEditor} onSave={(text) => { updateObjectText(editingObject.id, text); closeObjectEditor() }} />}
+      {templatesOpen && <TemplateGallery onClose={closeTemplates} onOpen={openTemplate} />}
     </div>
   )
 }
 
-function SlideCanvas({ slide, selectedId, onSelect, onObjectPointerDown, onObjectDoubleClick, thumbnail = false, animate = false, animationElapsed = 0 }: {
+function TemplateGallery({ onClose, onOpen }: {
+  onClose: () => void
+  onOpen: (presentation: PresentationFile) => void
+}) {
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const backRef = useRef<HTMLButtonElement>(null)
+  const dialogRef = useRef<HTMLElement>(null)
+  const [previewId, setPreviewId] = useState<string | null>(null)
+  const preview = presentationTemplates.find((template) => template.id === previewId)
+  useEffect(() => {
+    if (previewId) backRef.current?.focus()
+  }, [previewId])
+  useEffect(() => {
+    closeRef.current?.focus()
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+      if (event.key !== 'Tab') return
+      const buttons = dialogRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
+      if (!buttons?.length) return
+      const first = buttons[0]
+      const last = buttons[buttons.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+
+  return (
+    <div className="dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+      <section ref={dialogRef} className="object-editor-dialog template-gallery" role="dialog" aria-modal="true" aria-labelledby="template-gallery-title" aria-describedby="template-gallery-description">
+        <header>
+          <div>
+            <h2 id="template-gallery-title">{preview ? preview.presentation.name : 'Örnek sunum şablonları'}</h2>
+            <p id="template-gallery-description">{preview ? preview.description : 'Şablonları ve tüm slaytlarını önizleyin. Açmadan önce mevcut sunumunuzu korumak için JSON olarak indirin.'}</p>
+          </div>
+          <button ref={closeRef} className="dialog-close" onClick={onClose} aria-label="Şablonları kapat">×</button>
+        </header>
+        {preview ? (
+          <>
+            <div className="template-preview-grid">
+              {preview.presentation.slides.map((slide, index) => (
+                <div className="template-preview-slide" key={slide.id}>
+                  <div aria-hidden="true"><SlideThumbnail slide={slide} /></div>
+                  <span>{index + 1}. {slide.title}</span>
+                </div>
+              ))}
+            </div>
+            <footer>
+              <button ref={backRef} className="text-button" onClick={() => { setPreviewId(null); closeRef.current?.focus() }}>Tüm şablonlar</button>
+              <button className="present-button" onClick={() => onOpen(preview.presentation)}>Şablonu aç</button>
+            </footer>
+          </>
+        ) : (
+          <div className="template-grid">
+            {presentationTemplates.map((template) => (
+              <div className="template-card-wrap" key={template.id}>
+                <button className="template-card" aria-label={`${template.presentation.name} şablonunu aç`} onClick={() => onOpen(template.presentation)}>
+                  <div aria-hidden="true"><SlideThumbnail slide={template.presentation.slides[0]} /></div>
+                  <strong>{template.presentation.name}</strong>
+                  <span>{template.description}</span>
+                  <span className="template-card-action">{template.presentation.slides.length} slayt · Şablonu aç</span>
+                </button>
+                <button className="template-preview-button" aria-label={`${template.presentation.name} tüm slaytları önizle`} onClick={() => setPreviewId(template.id)}>Tüm slaytları önizle</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function SlideThumbnail({ slide }: { slide: Slide }) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+
+  useLayoutEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+    const updateWidth = () => setWidth(container.clientWidth)
+    updateWidth()
+    const observer = new ResizeObserver(updateWidth)
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [])
+
+  return (
+    <div className="thumbnail" ref={containerRef}>
+      <div className="thumbnail-render" style={{ transform: `scale(${width / 960})` }}>
+        <SlideCanvas slide={slide} thumbnail />
+      </div>
+    </div>
+  )
+}
+
+function SlideCanvas({ slide, selectedIds = [], onSelect, onObjectPointerDown, onObjectDoubleClick, thumbnail = false, animate = false, animationElapsed = 0 }: {
   slide: Slide
-  selectedId: string | null
-  onSelect?: (id: string) => void
+  selectedIds?: string[]
+  onSelect?: (id: string, event: React.MouseEvent<HTMLElement>) => void
   onObjectPointerDown?: (object: SlideObject, mode: ObjectInteraction['mode'], event: React.PointerEvent<HTMLElement>) => void
   onObjectDoubleClick?: (object: SlideObject, event: React.MouseEvent<HTMLElement>) => void
   thumbnail?: boolean
   animate?: boolean
   animationElapsed?: number
 }) {
+  const frameRef = useRef<HTMLDivElement>(null)
+  const [scale, setScale] = useState(1)
+  useLayoutEffect(() => {
+    const frame = frameRef.current
+    if (!frame) return
+    const updateScale = () => {
+      if (frame.clientWidth > 0 && frame.clientHeight > 0) {
+        setScale(Math.min(frame.clientWidth / CANVAS_WIDTH, frame.clientHeight / CANVAS_HEIGHT))
+      }
+    }
+    updateScale()
+    const observer = new ResizeObserver(updateScale)
+    observer.observe(frame)
+    return () => observer.disconnect()
+  }, [])
+
   const animatedObjects = slide.objects.filter((object) => getObjectAnimation(object.kind, object.animation))
   const longestDuration = Math.max(0.3, ...animatedObjects.map((object) => getObjectAnimation(object.kind, object.animation)?.duration.default ?? 0))
   const staggerDelay = Math.min(0.3, longestDuration * 0.18)
 
-  return (
-    <div className={`slide-canvas ${thumbnail ? 'thumbnail-canvas' : ''} ${animate ? 'animate-canvas' : ''}`} style={{ background: slide.background }}>
-      {slide.objects.map((object, objectIndex) => {
+  const renderObject = (object: SlideObject, objectIndex: number, grouped = false): React.ReactNode => {
         const animation = getObjectAnimation(object.kind, object.animation)
-        const progress = animate && animation
+        const progress = animate && animation && !grouped
           ? clamp((animationElapsed - objectIndex * staggerDelay) / animation.duration.default, 0, 1)
           : 1
-        const visual = animation && animate ? animation.evaluate(progress) : {}
+        const visual = animation && animate && !grouped ? animation.evaluate(progress) : {}
+        const isSelected = !grouped && selectedIds.includes(object.id)
         const hasPerPartReveal = object.kind === 'table' || object.kind === 'chart'
           || (object.kind === 'text' && ['text-typewriter', 'text-typewriter-caret', 'text-letters', 'text-letters-random', 'text-letters-draw-thicken', 'text-words', 'text-words-wave', 'text-words-blur', 'text-words-slide', 'text-words-slide-reverse'].includes(object.animation))
         const animatedStyle = getAnimatedStyle(visual, !hasPerPartReveal)
         const objectStyle: React.CSSProperties = {
-          left: `${object.x / 10.24}%`,
-          top: `${object.y / 7.2}%`,
-          width: `${object.width / 10.24}%`,
-          height: `${object.height / 7.2}%`,
+          left: object.x,
+          top: object.y,
+          width: object.width,
+          height: object.height,
           ...animatedStyle,
         }
+        const dataStyle: React.CSSProperties = { ...objectStyle, ...getDataObjectStyle(object) }
+        const titleStyle = getDataTitleStyle(object)
 
+        if (object.kind === 'group') {
+          return (
+            <div key={object.id} className={`canvas-object group ${isSelected ? 'selected' : ''}`} style={objectStyle} onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)} onClick={(event) => { event.stopPropagation(); onSelect?.(object.id, event) }}>
+              <div className="group-contents">{object.children?.map((child, index) => renderObject(child, index, true))}</div>
+            </div>
+          )
+        }
         if (object.kind === 'table') {
           const [header, ...rows] = object.text.split('\n')
           return (
-            <div key={object.id} className={`canvas-object canvas-table ${selectedId === object.id ? 'selected' : ''}`} style={objectStyle} onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)} onClick={(event) => { event.stopPropagation(); onSelect?.(object.id) }} onDoubleClick={(event) => onObjectDoubleClick?.(object, event)}>
+            <div key={object.id} className={`canvas-object canvas-table table-style-${object.tableStyle ?? 'standard'} ${object.transparent ? 'transparent-background' : ''} ${isSelected ? 'selected' : ''}`} style={dataStyle} onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)} onClick={(event) => { event.stopPropagation(); onSelect?.(object.id, event) }} onDoubleClick={(event) => onObjectDoubleClick?.(object, event)}>
+              <div className="data-object-contents">
+              {object.title && <div className="data-object-title" style={titleStyle}>{object.title}</div>}
               <table><thead><tr>{header.split('|').map((cell, index) => <th key={index} style={getTableCellStyle(object.animation, progress, -1, index, rows.length, header.split('|').length)}>{cell}</th>)}</tr></thead><tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>{row.split('|').map((cell, cellIndex) => <td key={cellIndex} style={getTableCellStyle(object.animation, progress, rowIndex, cellIndex, rows.length, header.split('|').length)}>{cell}</td>)}</tr>)}</tbody></table>
-              {selectedId === object.id && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
+              </div>
+              {isSelected && selectedIds.length === 1 && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
             </div>
           )
         }
         if (object.kind === 'chart') {
           const values = object.text.split(';').map((item) => item.split(':')).filter((item) => item.length === 2)
           const max = Math.max(...values.map((item) => Number(item[1]) || 0), 1)
+          const chartType = object.chartType ?? 'column'
           return (
-            <div key={object.id} className={`canvas-object canvas-chart ${selectedId === object.id ? 'selected' : ''}`} style={{ ...objectStyle, color: object.color }} onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)} onClick={(event) => { event.stopPropagation(); onSelect?.(object.id) }} onDoubleClick={(event) => onObjectDoubleClick?.(object, event)}>
-              {values.map((item, index) => {
-                const barProgress = getChartBarProgress(object.animation, progress, index, values.length)
-                return <div className="chart-column" key={index}><b style={{ height: `${((Number(item[1]) || 0) / max) * 75 * barProgress}%`, background: object.color }} /><span style={{ opacity: object.animation === 'chart-count-labels' ? barProgress : 1 }}>{item[0]}</span></div>
-              })}
-              {selectedId === object.id && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
+            <div key={object.id} className={`canvas-object canvas-chart chart-type-${chartType} ${isSelected ? 'selected' : ''}`} style={{ ...dataStyle, color: object.color }} onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)} onClick={(event) => { event.stopPropagation(); onSelect?.(object.id, event) }} onDoubleClick={(event) => onObjectDoubleClick?.(object, event)}>
+              <div className="data-object-contents">
+              {object.title && <div className="data-object-title" style={titleStyle}>{object.title}</div>}
+              <div className="chart-content">
+                <ChartRenderer
+                  type={chartType}
+                  values={values.map(([label, value]) => ({ label, value: Number(value) || 0 }))}
+                  max={max}
+                  color={object.color}
+                  progress={progress}
+                  animation={object.animation}
+                  barWidth={object.barWidth ?? 70}
+                  barThickness={object.barThickness ?? 16}
+                  lineWidth={object.lineWidth ?? 5}
+                  pieSize={object.pieSize ?? 72}
+                  legendWidth={object.legendWidth ?? 40}
+                />
+              </div>
+              </div>
+              {isSelected && selectedIds.length === 1 && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
             </div>
           )
         }
 
         if (object.kind === 'shape') {
+          const shapeType = object.shapeType ?? 'rounded'
           return (
-            <div key={object.id} className={`canvas-object shape ${selectedId === object.id ? 'selected' : ''}`} style={{ ...objectStyle, color: object.color, background: object.background, fontSize: `${thumbnail ? Math.max(4, object.fontSize * 0.13) : object.fontSize}px` }} onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)} onClick={(event) => { event.stopPropagation(); onSelect?.(object.id) }} onDoubleClick={(event) => onObjectDoubleClick?.(object, event)}>
-              {object.text}
-              {selectedId === object.id && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
+            <div key={object.id} className={`canvas-object shape ${isSelected ? 'selected' : ''}`} style={{ ...objectStyle, color: object.color, background: shapeType === 'rounded' && !object.transparent ? object.background : 'transparent', outline: shapeType === 'rounded' && object.borderWidth ? `${object.borderWidth}px solid ${object.borderColor ?? '#64748b'}` : undefined, outlineOffset: shapeType === 'rounded' && object.borderWidth ? `-${object.borderWidth}px` : undefined, fontSize: `${object.fontSize}px` }} onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)} onClick={(event) => { event.stopPropagation(); onSelect?.(object.id, event) }} onDoubleClick={(event) => { if (shapeType !== 'icon') onObjectDoubleClick?.(object, event) }}>
+              <ShapeGraphic type={shapeType} icon={object.iconName} fill={object.background} color={object.color} transparent={object.transparent} borderWidth={object.borderWidth} borderColor={object.borderColor} width={object.width} height={object.height} />
+              {shapeType !== 'icon' && <span style={{ position: 'relative', zIndex: 1 }}>{object.text}</span>}
+              {isSelected && selectedIds.length === 1 && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
             </div>
           )
         }
@@ -1045,22 +1500,224 @@ function SlideCanvas({ slide, selectedId, onSelect, onObjectPointerDown, onObjec
         return (
           <div
             key={object.id}
-            className={`canvas-object text ${selectedId === object.id ? 'selected' : ''}`}
+            className={`canvas-object text ${isSelected ? 'selected' : ''}`}
             style={{
               ...objectStyle,
               color: object.color,
-              fontSize: `${thumbnail ? Math.max(3, object.fontSize * 0.11) : object.fontSize}px`,
+              fontSize: `${object.fontSize}px`,
             }}
             onPointerDown={(event) => onObjectPointerDown?.(object, 'move', event)}
-            onClick={(event) => { event.stopPropagation(); onSelect?.(object.id) }}
+            onClick={(event) => { event.stopPropagation(); onSelect?.(object.id, event) }}
             onDoubleClick={(event) => onObjectDoubleClick?.(object, event)}
           >
             {renderAnimatedText(object, progress, visual)}
-            {selectedId === object.id && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
+            {isSelected && selectedIds.length === 1 && !thumbnail && !animate && <button className="resize-handle" title="Yeniden boyutlandır" onPointerDown={(event) => onObjectPointerDown?.(object, 'resize', event)} />}
+          </div>
+        )
+  }
+  return (
+    <div className="slide-canvas-frame" ref={frameRef}>
+    <div className={`slide-canvas ${thumbnail ? 'thumbnail-canvas' : ''} ${animate ? 'animate-canvas' : ''}`} style={{ background: slide.background, transform: `translate(-50%, -50%) scale(${scale})`, '--canvas-scale': scale } as React.CSSProperties}>
+      {slide.objects.map((object, index) => renderObject(object, index))}
+    </div>
+    </div>
+  )
+}
+
+type ChartRendererProps = {
+  type: ChartType
+  values: { label: string; value: number }[]
+  max: number
+  color: string
+  progress: number
+  animation: string
+  barWidth: number
+  barThickness: number
+  lineWidth: number
+  pieSize: number
+  legendWidth: number
+}
+
+function ChartRenderer({ type, values, max, color, progress, animation, barWidth, barThickness, lineWidth, pieSize, legendWidth }: ChartRendererProps) {
+  const palette = chartPalette(color)
+
+  if (type === 'bar') {
+    return (
+      <div className="chart-horizontal-bars">
+        {values.map((item, index) => {
+          const part = chartBarProgress(animation, progress, index, values.length)
+          return <div className="chart-horizontal-row" key={`${item.label}-${index}`}>
+            <span>{item.label}</span>
+            <div className="chart-horizontal-track" style={{ height: barThickness }}>
+              <b data-width={(item.value / max) * 100} style={{ width: `${(item.value / max) * 100 * part}%`, background: palette[index % palette.length] }} />
+            </div>
+            <strong data-value={item.value}>{Math.round(item.value * part)}</strong>
+          </div>
+        })}
+      </div>
+    )
+  }
+
+  if (type === 'line' || type === 'area') {
+    const chartWidth = 600
+    const left = 20
+    const bottom = 190
+    const points = values.map((item, index) => {
+      const x = left + (values.length === 1 ? chartWidth / 2 : index * chartWidth / (values.length - 1))
+      const y = bottom - (item.value / max) * 150 * progress
+      return { x, y, item }
+    })
+    const linePath = points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.y}`).join(' ')
+    const areaPath = `${linePath} L ${points.at(-1)?.x ?? left} ${bottom} L ${points[0]?.x ?? left} ${bottom} Z`
+    return (
+      <div className="chart-line-wrap">
+        <svg viewBox="0 0 640 230" role="img" aria-label="Çizgi grafik">
+          {[0, 1, 2, 3].map((line) => <line key={line} x1="20" x2="620" y1={40 + line * 50} y2={40 + line * 50} className="chart-grid-line" />)}
+          {type === 'area' && <path d={areaPath} fill={safeCssColor(color, '#5b5ce2')} fillOpacity=".18" />}
+          <path d={linePath} fill="none" stroke={safeCssColor(color, '#5b5ce2')} strokeWidth={lineWidth} strokeLinecap="round" strokeLinejoin="round" />
+          {points.map((point, index) => (
+            <g key={`${point.item.label}-${index}`}>
+              <circle cx={point.x} cy={point.y} r="7" fill="white" stroke={palette[index % palette.length]} strokeWidth="4" />
+              <text x={point.x} y="218" textAnchor="middle" className="chart-axis-label">{point.item.label}</text>
+            </g>
+          ))}
+        </svg>
+      </div>
+    )
+  }
+
+  if (type === 'pie' || type === 'donut') {
+    const total = values.reduce((sum, item) => sum + item.value, 0)
+    const gradient = pieGradient(values.map((item) => item.value), color, progress, animation)
+    return (
+      <div className="chart-pie-wrap" style={{ gridTemplateColumns: `minmax(0, ${100 - legendWidth}fr) minmax(0, ${legendWidth}fr)` }}>
+        <div
+          className={type === 'donut' ? 'chart-donut' : 'chart-pie'}
+          style={{ width: `${pieSize}%`, maxWidth: `${pieSize}cqh`, background: type === 'pie' ? gradient : undefined }}
+        >
+          {type === 'donut' && <div className="chart-donut-segments" style={{ background: gradient }} />}
+          {type === 'donut' && <div className="chart-donut-center"><strong data-total={total}>{Math.round(total * progress)}</strong><span>Toplam</span></div>}
+        </div>
+        <div className="chart-legend">
+          {values.map((item, index) => (
+            <span key={`${item.label}-${index}`}><i style={{ background: palette[index % palette.length] }} />{item.label}</span>
+          ))}
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="chart-columns">
+      {values.map((item, index) => {
+        const barProgress = chartBarProgress(animation, progress, index, values.length)
+        return (
+          <div className="chart-column bar-wrap" key={`${item.label}-${index}`}>
+            <b data-height={`${(item.value / max) * 75}%`} style={{ width: `${barWidth}%`, height: `${(item.value / max) * 75 * barProgress}%`, background: palette[index % palette.length] }} />
+            <strong style={{ opacity: animation === 'chart-count-labels' ? barProgress : 1 }}>{Math.round(item.value * barProgress)}</strong>
+            <span>{item.label}</span>
           </div>
         )
       })}
     </div>
+  )
+}
+
+function getDataObjectStyle(object: SlideObject): React.CSSProperties {
+  return {
+    background: object.transparent ? 'transparent' : safeCssBackground(object.background),
+    borderRadius: object.cornerRadius ?? 0,
+    outline: object.borderWidth ? `${object.borderWidth}px solid ${object.borderColor ?? '#64748b'}` : undefined,
+    outlineOffset: object.borderWidth ? `-${object.borderWidth}px` : undefined,
+  }
+}
+
+function getDataTitleStyle(object: SlideObject): React.CSSProperties {
+  return {
+    textAlign: object.titleAlign ?? 'left',
+    fontFamily: !object.titleFont || object.titleFont === 'Varsayılan' ? 'inherit' : object.titleFont,
+    fontSize: object.titleFontSize ?? 16,
+    color: object.titleColor ?? '#172033',
+    fontWeight: (object.titleBold ?? true) ? 700 : 400,
+    fontStyle: object.titleItalic ? 'italic' : 'normal',
+  }
+}
+
+function renderExportObject(object: SlideObject, objectIndex?: number): string {
+  if (object.kind === 'group') {
+    const index = objectIndex === undefined ? '' : ` data-object-index="${objectIndex}"`
+    return `<div class="object object-group"${index} style="left:${object.x}px;top:${object.y}px;width:${object.width}px;height:${object.height}px">${object.children?.map((child) => renderExportObject(child)).join('') ?? ''}</div>`
+  }
+  if (object.kind === 'table' || object.kind === 'chart') return renderExportDataObject(object, objectIndex)
+  if (object.kind === 'shape') return renderExportShapeObject(object, objectIndex)
+  const index = objectIndex === undefined ? '' : ` data-object-index="${objectIndex}"`
+  return `<div class="object text"${index} style="left:${object.x}px;top:${object.y}px;width:${object.width}px;height:${object.height}px;color:${safeCssColor(object.color, '#172033')};font-size:${object.fontSize}px">${escapeHtml(object.text)}</div>`
+}
+
+function renderExportShapeObject(object: SlideObject, objectIndex?: number): string {
+  const type = object.shapeType ?? 'rounded'
+  const style: React.CSSProperties = {
+    left: object.x,
+    top: object.y,
+    width: object.width,
+    height: object.height,
+    color: safeCssColor(object.color, '#172033'),
+    background: type === 'rounded' && !object.transparent ? safeCssBackground(object.background, 'transparent') : 'transparent',
+    outline: type === 'rounded' && object.borderWidth ? `${object.borderWidth}px solid ${safeCssColor(object.borderColor ?? '#64748b', '#64748b')}` : undefined,
+    outlineOffset: type === 'rounded' && object.borderWidth ? `-${object.borderWidth}px` : undefined,
+    fontSize: object.fontSize,
+    whiteSpace: 'pre-line',
+  }
+  return renderToStaticMarkup(
+    <div className="object shape" data-object-index={objectIndex} style={style}>
+      <ShapeGraphic type={type} icon={object.iconName} fill={object.background} color={object.color} transparent={object.transparent} borderWidth={object.borderWidth} borderColor={object.borderColor} width={object.width} height={object.height} />
+      {type !== 'icon' && <span style={{ position: 'relative', zIndex: 1 }}>{object.text}</span>}
+    </div>,
+  )
+}
+
+function renderExportDataObject(object: SlideObject, objectIndex?: number): string {
+  const isTable = object.kind === 'table'
+  const classes = [
+    'object', 'export-data', isTable ? 'canvas-table' : 'canvas-chart',
+    isTable ? `table-style-${object.tableStyle ?? 'standard'}` : `chart-type-${object.chartType ?? 'column'}`,
+    object.transparent ? 'transparent-background' : '',
+  ].filter(Boolean).join(' ')
+  const style: React.CSSProperties = {
+    left: object.x, top: object.y, width: object.width, height: object.height,
+    ...getDataObjectStyle(object),
+  }
+  const values = parseChartDraft(object.text).map((point) => {
+    const value = Number(point.value)
+    return { label: point.label, value: Number.isFinite(value) && value >= 0 ? value : 0 }
+  })
+  const { headers, rows } = parseTableDraft(object.text)
+  return renderToStaticMarkup(
+    <div className={classes} style={style} data-object-index={objectIndex}>
+      <div className="data-object-contents">
+      {object.title && <div className="data-object-title" style={getDataTitleStyle(object)}>{object.title}</div>}
+      {isTable ? (
+        <table>
+          <thead><tr>{headers.map((cell, index) => <th key={index}>{cell}</th>)}</tr></thead>
+          <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, index) => <td key={index}>{cell}</td>)}</tr>)}</tbody>
+        </table>
+      ) : (
+        <div className="chart-content"><ChartRenderer
+          type={object.chartType ?? 'column'}
+          values={values}
+          max={Math.max(1, ...values.map((point) => point.value))}
+          color={safeCssColor(object.color, '#5b5ce2')}
+          progress={1}
+          animation={object.animation}
+          barWidth={object.barWidth ?? 70}
+          barThickness={object.barThickness ?? 16}
+          lineWidth={object.lineWidth ?? 5}
+          pieSize={object.pieSize ?? 72}
+          legendWidth={object.legendWidth ?? 40}
+        /></div>
+      )}
+      </div>
+    </div>,
   )
 }
 
@@ -1128,15 +1785,6 @@ function renderAnimatedText(object: SlideObject, progress: number, visual: Retur
     return <span className="text-underline-animation">{object.text}<span style={{ width: `${(visual.underline ?? 0) * 100}%` }} /></span>
   }
   return object.text
-}
-
-function getChartBarProgress(animationId: string, progress: number, index: number, count: number) {
-  if (animationId === 'chart-rise-sequence' || animationId === 'chart-column-wave' || animationId === 'chart-column-reverse') {
-    const itemIndex = animationId === 'chart-column-reverse' ? count - 1 - index : index
-    const waveOffset = animationId === 'chart-column-wave' ? itemIndex * 0.55 : itemIndex
-    return clamp(progress * (count + 1) - waveOffset, 0, 1)
-  }
-  return progress
 }
 
 function getTableCellStyle(animationId: string, progress: number, rowIndex: number, columnIndex: number, rowCount: number, columnCount: number): React.CSSProperties {
